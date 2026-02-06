@@ -6,8 +6,17 @@ import sys
 import websocket
 
 # Matter protocol cluster IDs
-CLUSTER_ACCESS_CONTROL = 31
+CLUSTER_DESCRIPTOR = 29
 CLUSTER_BINDING = 30
+CLUSTER_ACCESS_CONTROL = 31
+CLUSTER_BASIC_INFORMATION = 40
+
+# Descriptor cluster attributes
+ATTR_SERVER_LIST = 1
+ATTR_CLIENT_LIST = 2
+
+# Basic Information cluster attributes
+ATTR_NODE_LABEL = 5
 
 # Matter ACL privilege levels
 PRIVILEGE_OPERATE = 3
@@ -90,7 +99,7 @@ def find_matching_acl_entries(entries, reference):
     return [entry for entry in entries if matches_acl_entry(entry, reference)]
 
 
-def read_attribute(ws, msg_id_gen, node_id, attribute_path):
+def read_attribute(ws, msg_id_gen, node_id, attribute_path, silent=False):
     """
     Read an attribute from a Matter node.
 
@@ -99,9 +108,10 @@ def read_attribute(ws, msg_id_gen, node_id, attribute_path):
         msg_id_gen: Message ID generator
         node_id: Target node ID
         attribute_path: Attribute path string (e.g., "0/31/0")
+        silent: If True, return None on error instead of raising
 
     Returns:
-        The response data dictionary
+        The response data dictionary, or None if silent=True and reading fails
     """
     message = {
         "message_id": msg_id_gen.next(),
@@ -113,7 +123,12 @@ def read_attribute(ws, msg_id_gen, node_id, attribute_path):
     }
     ws.send(json.dumps(message))
     response = json.loads(ws.recv())
-    raise_on_error(response)
+
+    if "error_code" in response:
+        if silent:
+            return None
+        raise_on_error(response)
+
     return response
 
 
@@ -144,6 +159,170 @@ def write_attribute(ws, msg_id_gen, node_id, attribute_path, value):
     response = json.loads(ws.recv())
     raise_on_error(response)
     return response
+
+
+def get_device_name(ws, msg_id_gen, node_id, endpoint):
+    """
+    Get the name/label of a Matter device.
+
+    Args:
+        ws: WebSocket connection
+        msg_id_gen: Message ID generator
+        node_id: Node ID
+        endpoint: Endpoint number
+
+    Returns:
+        Device name string, or "Unknown" if not available
+    """
+    # Try to read NodeLabel from Basic Information cluster (40)
+    label_path = f"{endpoint}/{CLUSTER_BASIC_INFORMATION}/{ATTR_NODE_LABEL}"
+    response = read_attribute(ws, msg_id_gen, node_id, label_path, silent=True)
+
+    if response and "result" in response:
+        label = response["result"].get(label_path, "")
+        if label and label.strip():
+            return label.strip()
+
+    return "Unknown"
+
+
+def get_supported_clusters(ws, msg_id_gen, node_id, endpoint):
+    """
+    Get the list of clusters supported by a device endpoint.
+
+    Args:
+        ws: WebSocket connection
+        msg_id_gen: Message ID generator
+        node_id: Node ID
+        endpoint: Endpoint number
+
+    Returns:
+        Dict with 'server' and 'client' lists of cluster IDs, or None if unavailable
+    """
+    # Read ServerList from Descriptor cluster (29)
+    server_path = f"{endpoint}/{CLUSTER_DESCRIPTOR}/{ATTR_SERVER_LIST}"
+    server_response = read_attribute(ws, msg_id_gen, node_id, server_path, silent=True)
+
+    # Read ClientList from Descriptor cluster (29)
+    client_path = f"{endpoint}/{CLUSTER_DESCRIPTOR}/{ATTR_CLIENT_LIST}"
+    client_response = read_attribute(ws, msg_id_gen, node_id, client_path, silent=True)
+
+    result = {"server": [], "client": []}
+
+    if server_response and "result" in server_response:
+        result["server"] = server_response["result"].get(server_path, [])
+
+    if client_response and "result" in client_response:
+        result["client"] = client_response["result"].get(client_path, [])
+
+    return result if (result["server"] or result["client"]) else None
+
+
+def interrogate_device(ws, msg_id_gen, node_id, endpoint, role):
+    """
+    Interrogate a device and print its characteristics.
+
+    Args:
+        ws: WebSocket connection
+        msg_id_gen: Message ID generator
+        node_id: Node ID
+        endpoint: Endpoint number
+        role: "Sender" or "Receiver" for display purposes
+
+    Returns:
+        Dict with device capabilities
+    """
+    print(f"\n{'=' * 60}")
+    print(f"{role} Device: Node {node_id}, Endpoint {endpoint}")
+    print(f"{'=' * 60}")
+
+    # Get device name
+    name = get_device_name(ws, msg_id_gen, node_id, endpoint)
+    print(f"Name: {name}")
+
+    # Get supported clusters
+    clusters = get_supported_clusters(ws, msg_id_gen, node_id, endpoint)
+
+    capabilities = {
+        "name": name,
+        "supports_binding": False,
+        "supports_acl": False,
+        "server_clusters": [],
+        "client_clusters": []
+    }
+
+    if clusters:
+        capabilities["server_clusters"] = clusters["server"]
+        capabilities["client_clusters"] = clusters["client"]
+
+        print(f"\nServer Clusters (clusters this device implements):")
+        if clusters["server"]:
+            for cluster_id in clusters["server"]:
+                cluster_name = get_cluster_name(cluster_id)
+                print(f"  - {cluster_id}: {cluster_name}")
+                if cluster_id == CLUSTER_BINDING:
+                    capabilities["supports_binding"] = True
+                if cluster_id == CLUSTER_ACCESS_CONTROL:
+                    capabilities["supports_acl"] = True
+        else:
+            print("  (none found)")
+
+        print(f"\nClient Clusters (clusters this device can control):")
+        if clusters["client"]:
+            for cluster_id in clusters["client"]:
+                cluster_name = get_cluster_name(cluster_id)
+                print(f"  - {cluster_id}: {cluster_name}")
+        else:
+            print("  (none found)")
+
+    else:
+        print("\n⚠ WARNING: Could not read cluster information from this device")
+        print("  The device may not support the Descriptor cluster or is unreachable")
+
+    # Check specific capabilities based on role
+    print(f"\n{role} Capabilities:")
+    if role == "Sender":
+        if capabilities["supports_binding"]:
+            print(f"  ✓ Supports Binding cluster ({CLUSTER_BINDING}) - CAN act as binding source")
+        else:
+            print(f"  ✗ Does NOT support Binding cluster ({CLUSTER_BINDING}) - CANNOT act as binding source")
+            print(f"    This device cannot create bindings to other devices")
+
+    elif role == "Receiver":
+        if capabilities["supports_acl"]:
+            print(f"  ✓ Supports Access Control cluster ({CLUSTER_ACCESS_CONTROL}) - CAN receive bindings")
+        else:
+            print(f"  ✗ Does NOT support Access Control cluster ({CLUSTER_ACCESS_CONTROL}) - CANNOT receive bindings")
+            print(f"    This device may not accept direct bindings from other devices")
+
+    return capabilities
+
+
+def get_cluster_name(cluster_id):
+    """Return a human-readable name for common cluster IDs."""
+    cluster_names = {
+        3: "Identify",
+        4: "Groups",
+        5: "Scenes",
+        6: "On/Off",
+        8: "Level Control",
+        CLUSTER_DESCRIPTOR: "Descriptor",
+        CLUSTER_BINDING: "Binding",
+        CLUSTER_ACCESS_CONTROL: "Access Control",
+        CLUSTER_BASIC_INFORMATION: "Basic Information",
+        48: "General Commissioning",
+        49: "Network Commissioning",
+        50: "Diagnostic Logs",
+        51: "General Diagnostics",
+        54: "Administrator Commissioning",
+        60: "Operational Credentials",
+        62: "Group Key Management",
+        768: "Color Control",
+        1024: "Switch",
+        1030: "Occupancy Sensing",
+        1794: "Electrical Measurements",
+    }
+    return cluster_names.get(cluster_id, "Unknown")
 
 
 def update_receiver_acl(ws, msg_id_gen, fabric_id, sender, receiver):
@@ -256,8 +435,9 @@ def bind_nodes(url, sender, receiver):
     Bind two Matter nodes together.
 
     This establishes a direct binding from the sender to the receiver by:
-    1. Updating the receiver's ACL to authorize the sender
-    2. Adding a binding entry in the sender's binding table
+    1. Interrogating both devices to verify capabilities
+    2. Updating the receiver's ACL to authorize the sender
+    3. Adding a binding entry in the sender's binding table
 
     Args:
         url: WebSocket URL for the Matter server
@@ -277,30 +457,76 @@ def bind_nodes(url, sender, receiver):
             raise ValueError("No fabric_id received from Matter server")
 
         print(f"Fabric ID: {fabric_id}")
-        print(f"Binding: Node {sender['node']} Endpoint {sender['endpoint']} -> Node {receiver['node']} Endpoint {receiver['endpoint']}")
-        print()
+        print(f"\nAttempting to bind:")
+        print(f"  Source: Node {sender['node']} Endpoint {sender['endpoint']}")
+        print(f"  Target: Node {receiver['node']} Endpoint {receiver['endpoint']}")
 
         msg_id_gen = MessageIDGenerator()
 
+        # Phase 0: Interrogate devices
+        print(f"\n{'#' * 60}")
+        print("DEVICE INTERROGATION")
+        print(f"{'#' * 60}")
+
+        sender_caps = interrogate_device(ws, msg_id_gen, sender["node"], sender["endpoint"], "Sender")
+        receiver_caps = interrogate_device(ws, msg_id_gen, receiver["node"], receiver["endpoint"], "Receiver")
+
+        # Check if binding is possible
+        print(f"\n{'=' * 60}")
+        print("BINDING FEASIBILITY CHECK")
+        print(f"{'=' * 60}")
+
+        warnings = []
+        can_proceed = True
+
+        if not sender_caps["supports_binding"]:
+            warnings.append(f"⚠ CRITICAL: Sender does not support Binding cluster ({CLUSTER_BINDING})")
+            can_proceed = False
+
+        if not receiver_caps["supports_acl"]:
+            warnings.append(f"⚠ WARNING: Receiver does not support Access Control cluster ({CLUSTER_ACCESS_CONTROL})")
+            warnings.append(f"  The receiver may not accept the binding (will try anyway)")
+
+        if warnings:
+            print("\nIssues detected:")
+            for warning in warnings:
+                print(warning)
+        else:
+            print("✓ Both devices appear to support the required clusters")
+
+        if not can_proceed:
+            print("\n✗ CANNOT PROCEED: Sender device lacks required Binding cluster support")
+            ws.close()
+            sys.exit(1)
+
+        # Ask user if they want to proceed
+        print(f"\n{'=' * 60}")
+        print("Ready to proceed with binding operation")
+        print(f"{'=' * 60}")
+
         # Phase 1: Update receiver's ACL
-        update_receiver_acl(ws, msg_id_gen, fabric_id, sender, receiver)
         print()
+        update_receiver_acl(ws, msg_id_gen, fabric_id, sender, receiver)
 
         # Phase 2: Create binding on sender
-        create_binding(ws, msg_id_gen, fabric_id, sender, receiver)
         print()
+        create_binding(ws, msg_id_gen, fabric_id, sender, receiver)
 
-        print("Binding operation completed successfully!")
+        print(f"\n{'=' * 60}")
+        print("✓ Binding operation completed successfully!")
+        print(f"{'=' * 60}")
         ws.close()
 
     except websocket.WebSocketException as e:
-        print(f"WebSocket error: {e}", file=sys.stderr)
+        print(f"\n✗ WebSocket error: {e}", file=sys.stderr)
         sys.exit(1)
     except ValueError as e:
-        print(f"Matter protocol error: {e}", file=sys.stderr)
+        print(f"\n✗ Matter protocol error: {e}", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
-        print(f"Unexpected error: {e}", file=sys.stderr)
+        print(f"\n✗ Unexpected error: {e}", file=sys.stderr)
+        import traceback
+        traceback.print_exc()
         sys.exit(1)
 
 
