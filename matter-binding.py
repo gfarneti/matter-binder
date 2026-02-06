@@ -179,11 +179,25 @@ def get_device_name(ws, msg_id_gen, node_id, endpoint):
     response = read_attribute(ws, msg_id_gen, node_id, label_path, silent=True)
 
     if response and "result" in response:
-        label = response["result"].get(label_path, "")
-        if label and label.strip():
-            return label.strip()
+        label = response["result"].get(label_path)
 
-    return "Unknown"
+        # Handle different response types
+        if isinstance(label, str):
+            if label.strip():
+                return label.strip()
+        elif isinstance(label, dict):
+            # Sometimes the value is wrapped in a dict with a 'value' key
+            if "value" in label:
+                value = label["value"]
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            # Try to extract any string representation
+            return f"Node {node_id} (complex label: {label})"
+        elif label:
+            # For any other non-empty type, convert to string
+            return str(label)
+
+    return f"Node {node_id} (name unknown)"
 
 
 def get_supported_clusters(ws, msg_id_gen, node_id, endpoint):
