@@ -12,11 +12,15 @@ CLUSTER_ACCESS_CONTROL = 31
 CLUSTER_BASIC_INFORMATION = 40
 
 # Descriptor cluster attributes
+ATTR_DEVICE_TYPE_LIST = 0
 ATTR_SERVER_LIST = 1
 ATTR_CLIENT_LIST = 2
+ATTR_PARTS_LIST = 3
 
 # Basic Information cluster attributes
 ATTR_NODE_LABEL = 5
+ATTR_VENDOR_NAME = 1
+ATTR_PRODUCT_NAME = 3
 
 # Matter ACL privilege levels
 PRIVILEGE_OPERATE = 3
@@ -161,9 +165,25 @@ def write_attribute(ws, msg_id_gen, node_id, attribute_path, value):
     return response
 
 
-def get_device_name(ws, msg_id_gen, node_id, endpoint):
+def extract_value(data, path):
+    """Extract value from response data, handling various formats."""
+    if not data:
+        return None
+
+    value = data.get(path)
+    if value is None:
+        return None
+
+    # Handle dict wrapper
+    if isinstance(value, dict) and "value" in value:
+        return value["value"]
+
+    return value
+
+
+def get_device_info(ws, msg_id_gen, node_id, endpoint):
     """
-    Get the name/label of a Matter device.
+    Get comprehensive information about a Matter device.
 
     Args:
         ws: WebSocket connection
@@ -172,32 +192,83 @@ def get_device_name(ws, msg_id_gen, node_id, endpoint):
         endpoint: Endpoint number
 
     Returns:
-        Device name string, or "Unknown" if not available
+        Dict with device information
     """
-    # Try to read NodeLabel from Basic Information cluster (40)
+    info = {
+        "node_label": None,
+        "vendor_name": None,
+        "product_name": None,
+        "device_types": []
+    }
+
+    # Try to read NodeLabel from Basic Information cluster
     label_path = f"{endpoint}/{CLUSTER_BASIC_INFORMATION}/{ATTR_NODE_LABEL}"
     response = read_attribute(ws, msg_id_gen, node_id, label_path, silent=True)
-
     if response and "result" in response:
-        label = response["result"].get(label_path)
+        info["node_label"] = extract_value(response["result"], label_path)
 
-        # Handle different response types
-        if isinstance(label, str):
-            if label.strip():
-                return label.strip()
-        elif isinstance(label, dict):
-            # Sometimes the value is wrapped in a dict with a 'value' key
-            if "value" in label:
-                value = label["value"]
-                if isinstance(value, str) and value.strip():
-                    return value.strip()
-            # Try to extract any string representation
-            return f"Node {node_id} (complex label: {label})"
-        elif label:
-            # For any other non-empty type, convert to string
-            return str(label)
+    # Try to read VendorName
+    vendor_path = f"{endpoint}/{CLUSTER_BASIC_INFORMATION}/{ATTR_VENDOR_NAME}"
+    response = read_attribute(ws, msg_id_gen, node_id, vendor_path, silent=True)
+    if response and "result" in response:
+        info["vendor_name"] = extract_value(response["result"], vendor_path)
 
-    return f"Node {node_id} (name unknown)"
+    # Try to read ProductName
+    product_path = f"{endpoint}/{CLUSTER_BASIC_INFORMATION}/{ATTR_PRODUCT_NAME}"
+    response = read_attribute(ws, msg_id_gen, node_id, product_path, silent=True)
+    if response and "result" in response:
+        info["product_name"] = extract_value(response["result"], product_path)
+
+    # Read DeviceTypeList from Descriptor cluster
+    device_type_path = f"{endpoint}/{CLUSTER_DESCRIPTOR}/{ATTR_DEVICE_TYPE_LIST}"
+    response = read_attribute(ws, msg_id_gen, node_id, device_type_path, silent=True)
+    if response and "result" in response:
+        device_types = extract_value(response["result"], device_type_path)
+        if device_types:
+            info["device_types"] = device_types
+
+    return info
+
+
+def get_device_type_name(device_type_id):
+    """Return human-readable name for Matter device type IDs."""
+    # Extract the device type ID (could be int or dict)
+    if isinstance(device_type_id, dict):
+        dt_id = device_type_id.get("deviceType") or device_type_id.get("type")
+    else:
+        dt_id = device_type_id
+
+    device_types = {
+        # Lighting devices
+        256: "On/Off Light",
+        257: "Dimmable Light",
+        258: "Color Temperature Light",
+        259: "Extended Color Light",
+
+        # Plugs and switches
+        266: "On/Off Plug-in Unit",
+        267: "Dimmable Plug-in Unit",
+
+        # Switches and controls
+        15: "Generic Switch",
+        259: "Control Bridge",
+        2128: "Wall Switch",
+
+        # Sensors
+        21: "Contact Sensor",
+        262: "Occupancy Sensor",
+        770: "Temperature Sensor",
+        773: "Humidity Sensor",
+
+        # Other common types
+        10: "Door Lock",
+        14: "Scene Selector",
+        17: "Root Node",
+        22: "Aggregator",
+    }
+
+    name = device_types.get(dt_id, f"Unknown Type ({dt_id})")
+    return name
 
 
 def get_supported_clusters(ws, msg_id_gen, node_id, endpoint):
@@ -250,15 +321,36 @@ def interrogate_device(ws, msg_id_gen, node_id, endpoint, role):
     print(f"{role} Device: Node {node_id}, Endpoint {endpoint}")
     print(f"{'=' * 60}")
 
-    # Get device name
-    name = get_device_name(ws, msg_id_gen, node_id, endpoint)
-    print(f"Name: {name}")
+    # Get comprehensive device info
+    device_info = get_device_info(ws, msg_id_gen, node_id, endpoint)
+
+    # Display device identification
+    print(f"\nDevice Identification:")
+    if device_info["product_name"]:
+        print(f"  Product: {device_info['product_name']}")
+    if device_info["vendor_name"]:
+        print(f"  Vendor: {device_info['vendor_name']}")
+    if device_info["node_label"]:
+        print(f"  Label: {device_info['node_label']}")
+
+    if device_info["device_types"]:
+        print(f"\n  Device Types:")
+        for dt in device_info["device_types"]:
+            type_name = get_device_type_name(dt)
+            print(f"    - {type_name}")
+            # Show raw data if it's a dict
+            if isinstance(dt, dict):
+                print(f"      (Raw: {dt})")
+
+    if not any([device_info["product_name"], device_info["vendor_name"],
+                device_info["node_label"], device_info["device_types"]]):
+        print(f"  (No identification information available)")
 
     # Get supported clusters
     clusters = get_supported_clusters(ws, msg_id_gen, node_id, endpoint)
 
     capabilities = {
-        "name": name,
+        "device_info": device_info,
         "supports_binding": False,
         "supports_acl": False,
         "server_clusters": [],
